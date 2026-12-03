@@ -34,6 +34,13 @@ production keys never enter the repository. The build reads the key material
 from `keys/swupdate-keys/` by default; the location can be overridden with the
 `SEAPATH_SWUPDATE_*` variables documented in `seapath.conf.sample`.
 
+Release builds use the same layout with the production signing key. The CI
+setup, including its secrets and the `release` environment, is documented for
+maintainers on the
+link:https://lf-energy.atlassian.net/wiki/spaces/SEAP/pages/31821931/Maintainers[Maintainers wiki page].
+To verify a released package, see "Verifying a release package" in the
+link:../README.adoc[main README].
+
 WARNING: the private key currently has to be stored unencrypted on the build
 host because the Yocto SWUpdate class does not support encrypted private keys.
 Restrict its file permissions and CI secret access, and prefer a dedicated
