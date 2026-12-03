@@ -22,6 +22,8 @@ jobs:
   build-and-upload:
     name: Build and upload Artifacts to S3
     runs-on: ["self-hosted", "runner-sfl-seapath"]
+    # Holds the production SWUpdate signing secrets, behind required reviewers.
+    environment: release
     env:
       WORKSPACE: workspace-bitbake
     defaults:
@@ -39,12 +41,37 @@ jobs:
 
       - name: Set build ID (default to timestamp if not provided)
         working-directory: ${{ github.workspace }}
+        env:
+          INPUT_BUILD_ID: ${{ inputs.build_id }}
         run: |
-          BUILD_ID='${{ inputs.build_id }}'
+          BUILD_ID="$INPUT_BUILD_ID"
           if [ -z "$BUILD_ID" ]; then
             BUILD_ID=$(date +%F-%H-%M-%S)
           fi
+          # The ID ends up in file names, S3 paths and shell commands.
+          if [[ ! "$BUILD_ID" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::build_id may only contain letters, digits, '.', '_' and '-'"
+            exit 1
+          fi
           echo "BUILD_ID=$BUILD_ID" >> "$GITHUB_ENV"
+
+      - name: Check release signing secrets
+        env:
+          SWUPDATE_SIGNER_KEY: ${{ secrets.SWUPDATE_SIGNER_KEY }}
+          SWUPDATE_SIGNER_CERT: ${{ secrets.SWUPDATE_SIGNER_CERT }}
+          SWUPDATE_INTERMEDIATE_CA_CERT: ${{ secrets.SWUPDATE_INTERMEDIATE_CA_CERT }}
+          SWUPDATE_ROOT_CA_CERT: ${{ secrets.SWUPDATE_ROOT_CA_CERT }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for name in SWUPDATE_SIGNER_KEY SWUPDATE_SIGNER_CERT \
+              SWUPDATE_INTERMEDIATE_CA_CERT SWUPDATE_ROOT_CA_CERT; do
+            [ -n "${!name}" ] || missing+=("$name")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing secrets in the release environment: ${missing[*]}"
+            exit 1
+          fi
 
       - name: Init repo
         run: |
@@ -52,6 +79,74 @@ jobs:
             -u "${{ github.server_url }}/${{ env.REPO_MANIFEST_REPOSITORY }}" \
             -m "${{ env.REPO_MANIFEST_NAME }}"
           repo sync
+
+      # The keys must live inside the workspace, which is all the build
+      # container mounts. They are removed by the last step of the job.
+      - name: Install SWUpdate signing keys
+        env:
+          SWUPDATE_SIGNER_KEY: ${{ secrets.SWUPDATE_SIGNER_KEY }}
+          SWUPDATE_SIGNER_CERT: ${{ secrets.SWUPDATE_SIGNER_CERT }}
+          SWUPDATE_INTERMEDIATE_CA_CERT: ${{ secrets.SWUPDATE_INTERMEDIATE_CA_CERT }}
+          SWUPDATE_ROOT_CA_CERT: ${{ secrets.SWUPDATE_ROOT_CA_CERT }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p keys/swupdate-keys/ca
+          decode() {
+            printf '%s' "${!1}" | base64 -d > "keys/swupdate-keys/$2" || {
+              echo "::error::Secret $1 is not valid base64"
+              exit 1
+            }
+          }
+          decode SWUPDATE_SIGNER_KEY signer.key
+          decode SWUPDATE_SIGNER_CERT signer.crt
+          decode SWUPDATE_INTERMEDIATE_CA_CERT ca/intermediate-ca.crt
+          decode SWUPDATE_ROOT_CA_CERT ca/root-ca.crt
+
+      # Fail now rather than after hours of build.
+      - name: Check SWUpdate signing keys
+        run: |
+          set -euo pipefail
+          cd keys/swupdate-keys
+
+          if ! openssl x509 -in signer.crt -noout -checkend 0; then
+            echo "::error::The signing certificate is expired or unreadable"
+            exit 1
+          fi
+          if ! openssl x509 -in signer.crt -noout -checkend 7776000; then
+            echo "::warning::The signing certificate expires within 90 days"
+          fi
+
+          # Devices reject a signer that lacks this usage.
+          if ! openssl x509 -in signer.crt -noout -ext extendedKeyUsage |
+              grep "Code Signing" >/dev/null; then
+            echo "::error::The signing certificate lacks EKU=codeSigning"
+            exit 1
+          fi
+
+          # Trust the given root only, not the certificate stores of the
+          # runner. -no-CAstore appeared in OpenSSL 3.
+          trust=(-no-CApath)
+          if openssl verify -help 2>&1 | grep -e '-no-CAstore' >/dev/null; then
+            trust+=(-no-CAstore)
+          fi
+          if ! openssl verify "${trust[@]}" -CAfile ca/root-ca.crt \
+              -untrusted ca/intermediate-ca.crt signer.crt; then
+            echo "::error::The signing certificate does not chain to the root CA"
+            exit 1
+          fi
+
+          # An empty passphrase makes an encrypted key fail instead of prompt:
+          # the build cannot use one.
+          if ! key_pub="$(openssl pkey -in signer.key -passin pass: -pubout)"; then
+            echo "::error::Cannot read the signing key (it must be unencrypted)"
+            exit 1
+          fi
+          crt_pub="$(openssl x509 -in signer.crt -noout -pubkey)"
+          if [ "$key_pub" != "$crt_pub" ]; then
+            echo "::error::The signing key does not match the signing certificate"
+            exit 1
+          fi
 
       - name: Init build system
         run: cqfd init
@@ -62,7 +157,28 @@ jobs:
           # read and CQFD environment variables are not used, especially the
           # Yocto cache -related ones... Thus we source the bashrc file.
           source /etc/bash.bashrc
-          cqfd run tools/make_release.sh --tag ${BUILD_ID}
+          cqfd run tools/make_release.sh --tag "${BUILD_ID}" \
+            --swupdate-keys-dir "$PWD/keys/swupdate-keys"
+
+      # Nothing gets uploaded if this step fails.
+      - name: Verify release files
+        run: |
+          set -euo pipefail
+          scripts/verify-swu-signature.sh \
+            -c keys/swupdate-keys/ca/root-ca.crt \
+            release-files/
+
+          # The signing key must not be published, under any name. The SSH
+          # artifacts key is a different file and is published on purpose.
+          leaked=0
+          while IFS= read -r -d '' file; do
+            if [[ "${file##*/}" == *swupdate*.key ]] ||
+                cmp -s "$file" keys/swupdate-keys/signer.key; then
+              echo "::error::Private key material in the release files: $file"
+              leaked=1
+            fi
+          done < <(find release-files ! -type d -print0)
+          [ "$leaked" -eq 0 ]
 
       - name: Upload to S3
         env:
@@ -86,3 +202,8 @@ jobs:
           echo "Build ID: ${BUILD_ID}"
           echo "Bucket: ${S3_BUCKET}"
           ls -lah release-files/
+
+      - name: Remove SWUpdate signing keys
+        if: always()
+        working-directory: ${{ github.workspace }}
+        run: rm -rf "${WORKSPACE:?}/keys/swupdate-keys"
