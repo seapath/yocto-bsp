@@ -4,6 +4,29 @@ set -e
 
 VERSION=""
 FULL_BUILD=false
+SWUPDATE_KEYS_DIR=""
+
+print_usage() {
+    cat 1>&2 <<EOF
+Usage: $0 [--tag <tag>] [--full-build] [--swupdate-keys-dir <path>]
+
+Options:
+    --tag <tag>                  Release version (default: latest git tag)
+    --full-build                 Also build the minimal, debug and cockpit images
+    --swupdate-keys-dir <path>   SWUpdate signing key directory. Must be an
+                                 absolute path inside the repository, because
+                                 the build container only mounts the
+                                 repository (default: keys/swupdate-keys)
+
+The key directory must contain signer.key, signer.crt, ca/root-ca.crt and
+ca/intermediate-ca.crt (see keys/README.adoc). Keys are never generated here.
+EOF
+}
+
+die() {
+    echo "Error: $*" 1>&2
+    exit 1
+}
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -15,14 +38,52 @@ while [ $# -gt 0 ]; do
             FULL_BUILD=true
             shift
             ;;
+        --swupdate-keys-dir)
+            [ -n "${2:-}" ] || die "--swupdate-keys-dir requires a path"
+            SWUPDATE_KEYS_DIR="$2"
+            shift 2
+            ;;
         *)
-            echo "Usage: $0 [--tag <tag>] [--full-build]"
+            print_usage
             exit 1
             ;;
     esac
 done
 
-cd $(dirname $0)/..
+cd "$(dirname "$0")/.."
+REPO_ROOT="$(pwd -P)"
+
+# Check the signing keys before spending hours building.
+if [ -n "$SWUPDATE_KEYS_DIR" ]; then
+    [[ "$SWUPDATE_KEYS_DIR" = /* ]] ||
+        die "--swupdate-keys-dir must be an absolute path: $SWUPDATE_KEYS_DIR"
+    KEYS_DIR="$(realpath -e -- "$SWUPDATE_KEYS_DIR")" ||
+        die "SWUpdate key directory not found: $SWUPDATE_KEYS_DIR"
+    [ -d "$KEYS_DIR" ] ||
+        die "--swupdate-keys-dir is not a directory: $KEYS_DIR"
+    [[ "$KEYS_DIR" = "$REPO_ROOT"/* ]] ||
+        die "SWUpdate key directory must be inside $REPO_ROOT: $KEYS_DIR"
+    # build.sh splits the seapath.conf values on whitespace
+    [[ "$KEYS_DIR" =~ ^[A-Za-z0-9._/+-]+$ ]] ||
+        die "Unsupported character in SWUpdate key directory: $KEYS_DIR"
+else
+    KEYS_DIR="$REPO_ROOT/keys/swupdate-keys"
+    [ -f "$KEYS_DIR/signer.key" ] ||
+        die "No SWUpdate signing key: use --swupdate-keys-dir or provide" \
+            "keys/swupdate-keys/ (see keys/README.adoc)"
+fi
+
+for key_file in signer.key signer.crt ca/root-ca.crt ca/intermediate-ca.crt; do
+    [ -s "$KEYS_DIR/$key_file" ] ||
+        die "Missing or empty SWUpdate key file: $KEYS_DIR/$key_file"
+done
+
+# The CA certificates are published with the release.
+for key_file in ca/root-ca.crt ca/intermediate-ca.crt; do
+    if grep -q "PRIVATE KEY" "$KEYS_DIR/$key_file"; then
+        die "Private key found in a certificate file: $KEYS_DIR/$key_file"
+    fi
+done
 
 # Try to the version release from git
 if [ -z "$VERSION" ]; then
@@ -40,10 +101,17 @@ mkdir -p release-files
 .repo/repo/repo manifest -r > release-files/"${VERSION}".xml
 cp .cqfd/docker/seapath-release-key release-files/seapath-"${VERSION}"-artifacts-key
 cp .cqfd/docker/seapath-release-key.pub release-files/seapath-"${VERSION}"-artifacts-key.pub
+install -m 0644 "$KEYS_DIR"/ca/root-ca.crt \
+    release-files/seapath-"${VERSION}"-swupdate-root-ca.crt
+install -m 0644 "$KEYS_DIR"/ca/intermediate-ca.crt \
+    release-files/seapath-"${VERSION}"-swupdate-intermediate-ca.crt
 
 # Prepare build environment
 cp .cqfd/docker/seapath-release-key.pub keys/ansible_public_ssh_key.pub
 cp -f seapath.conf.sample seapath.conf
+if [ -n "$SWUPDATE_KEYS_DIR" ]; then
+    printf '\nSEAPATH_SWUPDATE_KEYS_DIR="%s"\n' "$KEYS_DIR" >> seapath.conf
+fi
 
 # Build seapath-flasher image
 ./build.sh -v -i seapath-flasher --distro seapath-flash --machine seapath-installer
