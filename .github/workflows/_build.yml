@@ -108,30 +108,9 @@ jobs:
       - name: Verify signed SWU
         if: contains(matrix.cqfd_flavor, 'swu')
         run: |
-          shopt -s nullglob
-          swus=(build/tmp/deploy/images/*/*.swu)
-          if [ "${#swus[@]}" -eq 0 ]; then
-            echo "No .swu produced by ${{ matrix.cqfd_flavor }}" >&2
-            exit 1
-          fi
-          tmp="$(mktemp -d)"
-          trap 'rm -rf "$tmp"' EXIT
-          for swu in "${swus[@]}"; do
-            # Skip the non-timestamped symlink so each package is checked once.
-            [ -L "$swu" ] && continue
-            echo "== Checking $swu =="
-            # Resolve the path before cd: the redirection is expanded after it.
-            swu_abs="$(realpath "$swu")"
-            (cd "$tmp" && cpio -idm --no-absolute-filenames -H crc < "$swu_abs")
-            test -f "$tmp/sw-description.sig"
-            openssl cms -verify -binary -inform DER \
-              -in "$tmp/sw-description.sig" \
-              -content "$tmp/sw-description" \
-              -CAfile keys/swupdate-keys/ca/root-ca.crt \
-              -purpose any -out /dev/null
-            echo "Signature verified"
-            rm -f "$tmp"/*
-          done
+          scripts/verify-swu-signature.sh \
+            -c keys/swupdate-keys/ca/root-ca.crt \
+            build/tmp/deploy/images/*/
 
       - name: Upload SBOM file
         uses: actions/upload-artifact@v7
