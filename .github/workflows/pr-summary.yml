@@ -17,6 +17,9 @@ permissions: read-all
 jobs:
   create-summary:
     name: Create summary
+    # A cancelled run was replaced by a newer one, which posts its own summary.
+    # It also uploaded no results, so there would be nothing to report.
+    if: "${{ github.event.workflow_run.conclusion != 'cancelled' }}"
     # We cannot use ubuntu-slim here since we need Docker for the Jinja2 action
     # cf. https://github.com/actions/runner-images/issues/13583
     runs-on: ["ubuntu-latest"]
