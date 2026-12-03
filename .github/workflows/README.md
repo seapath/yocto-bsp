@@ -22,6 +22,10 @@ flowchart TD
         periodic-cve-check.yml
         _cve-check.yml
         _build.yml
+        build-and-s3-upload.yml
+        release-env([release environment])
+
+        build-and-s3-upload.yml -.->|reads secrets| release-env
 
         pr-bsp ==> _build.yml
         pr-bsp ==> _cve-check.yml
@@ -44,3 +48,9 @@ flowchart TD
         pr-deleg-meta -->|workflow_dispatch| pr-bsp
    end
 ```
+
+## Release builds
+
+`build-and-s3-upload.yml` is a `workflow_dispatch` workflow. The release orchestration in seapath/.github ([`build-release.yml`](https://github.com/seapath/.github/blob/main/.github/workflows/build-release.yml)) dispatches it, and it can also be started by hand. It builds the release images, signs the update packages with the production SWUpdate key, verifies the signatures and uploads the files to S3.
+
+Its job runs in the `release` GitHub Environment, which holds the signing secrets, and waits for a reviewer to approve the deployment. Maintainers will find the secrets and the environment setup on the [Maintainers wiki page](https://lf-energy.atlassian.net/wiki/spaces/SEAP/pages/31821931/Maintainers).

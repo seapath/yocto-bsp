@@ -431,6 +431,31 @@ key material from `keys/swupdate-keys/` by default; the `SEAPATH_SWUPDATE_*`
 variables documented in `seapath.conf.sample` override the location, which
 allows CI to inject an ephemeral PKI for each run.
 
+==== Verifying a release package
+
+Each release publishes its CA certificates as
+`seapath-<version>-swupdate-root-ca.crt` and
+`seapath-<version>-swupdate-intermediate-ca.crt`. To check a downloaded
+package:
+
+    $ scripts/verify-swu-signature.sh \
+        -c seapath-<version>-swupdate-root-ca.crt \
+        seapath-<version>-host-cluster-efi-image.rootfs.swu
+
+The script also accepts a directory, and then checks every `.swu` in it. It
+needs `openssl` and `cpio`. The package already carries the intermediate
+certificate, so only the root is passed.
+
+A root certificate downloaded from the same place as the package proves little:
+whoever can replace one can replace both. Compare its fingerprint with one you
+got through a separate, trusted channel:
+
+    $ openssl x509 -in seapath-<version>-swupdate-root-ca.crt -noout -fingerprint -sha256
+
+The script checks the signature of _sw-description_ only, not the artifact
+hashes it lists. SWUpdate checks those on the target. Verification also fails
+once a certificate of the chain has expired.
+
 ==== Key rotation
 
 Signing certificates can be rotated without changing the device trust store: a
